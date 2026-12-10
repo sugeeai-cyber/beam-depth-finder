@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Render a night-highway promo video from a single car photo.
 
-Usage: python3 render_night_drive.py <car_cutout_rgba.png> <out.mp4> [--still N]
+Usage: python3 render_night_drive.py <car_cutout_rgba.png> <out.mp4|png> [--vertical] [--still N]
 
 The car cutout must be the original photo with its background removed
 (same pixel size as the source photo). The script reconstructs the photo's
@@ -13,18 +13,25 @@ import numpy as np
 import cv2
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
-W, H, FPS, DUR = 1920, 1080, 30, 12.0
+ARGS = sys.argv[1:]
+VERTICAL = "--vertical" in ARGS
+STILL = int(ARGS[ARGS.index("--still") + 1]) if "--still" in ARGS else None
+POS = [a for i, a in enumerate(ARGS) if not a.startswith("--") and (i == 0 or ARGS[i - 1] != "--still")]
+SRC, OUT = POS[0], POS[1]
+
+if VERTICAL:   # 9:16 for Reels / Shorts
+    W, H = 1080, 1920
+    K, OX, OY = 0.62, 22, 770
+else:          # 16:9
+    W, H = 1920, 1080
+    K, OX, OY = 0.72, 360, 262
+FPS, DUR = 30, 12.0
+KS = K / 0.72          # pixel scale relative to the 16:9 layout
 NF = int(FPS * DUR)
 SPEED = 30.0           # m/s (~108 km/h)
 rng = np.random.default_rng(7)
 
 # ----------------------------------------------------------------- car layer
-SRC = sys.argv[1]
-OUT = sys.argv[2]
-STILL = int(sys.argv[4]) if len(sys.argv) > 4 and sys.argv[3] == "--still" else None
-
-K = 0.72                       # car scale into frame
-OX, OY = 360, 262              # car offset in frame
 # measured in the source photo (pixels)
 FRONT_CONTACT = (750, 935)
 REAR_CONTACT = (1500, 712)
@@ -74,6 +81,9 @@ def prep_car():
     hsv = cv2.cvtColor((src_rgb * 255).astype(np.uint8), cv2.COLOR_RGB2HSV).astype(np.float32)
     val, sat = hsv[..., 2] / 255, hsv[..., 1] / 255
     emis = np.zeros(a.shape, np.float32)
+    strobe = {"red": np.zeros_like(emis), "blue": np.zeros_like(emis)}
+    tint = {"red": np.zeros_like(emis), "blue": np.zeros_like(emis)}
+    hue = hsv[..., 0]
     for x0, y0, x1, y1, kind in LIGHT_BOXES:
         sub = np.zeros_like(emis)
         if kind in ("red", "blue"):
@@ -84,13 +94,25 @@ def prep_car():
         else:
             s = np.clip((val - 0.72) / 0.25, 0, 1) * np.clip((0.55 - sat) / 0.3, 0, 1)
         sub[y0:y1, x0:x1] = s[y0:y1, x0:x1]
-        emis = np.maximum(emis, sub)
+        if kind in strobe:
+            strobe[kind] = np.maximum(strobe[kind], sub)
+            # coloured glow on grille slats etc. that must go dark when the LED is off
+            hm = ((hue < 12) | (hue > 160)) if kind == "red" else ((hue > 95) & (hue < 140))
+            tm = hm * np.clip((sat - 0.25) / 0.3, 0, 1) * np.clip((val - 0.10) / 0.25, 0, 1)
+            box = np.zeros_like(emis)
+            box[y0 - 20:y1 + 45, x0 - 20:x1 + 20] = 1
+            tint[kind] = np.maximum(np.maximum(tint[kind], tm * box), sub)
+        else:
+            emis = np.maximum(emis, sub)
     emis *= a
+    for k_ in strobe:
+        strobe[k_] *= a
+        tint[k_] = cv2.GaussianBlur(tint[k_], (0, 0), 1.2) * a
 
     # --- wheel data (source px) for rotational blur
     green = ((hsv[..., 0] > 25) & (hsv[..., 0] < 50) & (sat > 0.45) & (val > 0.35)).astype(np.uint8)
     green = cv2.dilate(green, np.ones((5, 5), np.uint8))
-    return rgb, a, emis, green
+    return rgb, a, emis, green, strobe, tint
 
 
 def night_grade(rgb):
@@ -134,7 +156,7 @@ def rot_blur_wheel(img, green, c, r, angle0, spread, n=24):
     return out, m, (x0, y0, x1, y1)
 
 
-SRC_RGB, SRC_A, SRC_E, SRC_GREEN = prep_car()
+SRC_RGB, SRC_A, SRC_E, SRC_GREEN, SRC_STROBE, SRC_TINT = prep_car()
 
 
 def place(src, interp=cv2.INTER_AREA):
@@ -147,7 +169,7 @@ CAR_E = place(SRC_E)
 
 # ------------------------------------------------- camera reconstruction
 CX = W / 2
-CY = 468.0            # horizon line
+CY = OY + K * 286.0  # horizon line (eye level of the photo)
 WB = 2.61             # wheelbase (m)
 fx_, fy_ = tf(FRONT_CONTACT)
 rx_, ry_ = tf(REAR_CONTACT)
@@ -155,23 +177,11 @@ slope = (ry_ - fy_) / (rx_ - fx_)
 VPX = fx_ + (CY - fy_) / slope
 
 
-def solve(f):
-    th = math.atan((VPX - CX) / f)
-    h = WB * math.cos(th) / (f * (1 / (ry_ - CY) - 1 / (fy_ - CY)))
-    Zf, Zr = f * h / (fy_ - CY), f * h / (ry_ - CY)
-    dX = ((rx_ - CX) * Zr - (fx_ - CX) * Zf) / f
-    return th, h, dX - WB * math.sin(th)
-
-
-lo, hi = 300.0, 6000.0
-for _ in range(80):
-    mid = 0.5 * (lo + hi)
-    if solve(lo)[2] * solve(mid)[2] <= 0:
-        hi = mid
-    else:
-        lo = mid
-F = 0.5 * (lo + hi)
-TH, CAMH, _ = solve(F)
+# The wheel-contact line fixes the vanishing point but not the focal length;
+# 793 px (16:9 layout) matches the photo's wide-angle look.
+F = 793.0 * KS
+TH = math.atan((VPX - CX) / F)
+CAMH = WB * math.cos(TH) / (F * (1 / (ry_ - CY) - 1 / (fy_ - CY)))
 D = np.array([math.sin(TH), 0, math.cos(TH)], np.float32)   # car axis (front->rear)
 L = np.array([math.cos(TH), 0, -math.sin(TH)], np.float32)  # lateral, towards camera side
 Zf = F * CAMH / (fy_ - CY)
@@ -262,7 +272,7 @@ def make_sky():
     hor = np.array([0.030, 0.038, 0.075], np.float32)
     sky[:] = top + (hor - top) * t ** 2.2
     glow = np.exp(-((CY - yy) / 70.0) ** 2)[..., None] * np.array([0.10, 0.055, 0.03], np.float32)
-    sky += glow * (0.6 + 0.4 * np.exp(-((xx - 300) / 900) ** 2))[..., None]
+    sky += glow * (0.6 + 0.4 * np.exp(-((xx - 0.16 * W) / (0.47 * W)) ** 2))[..., None]
     # stars
     n = 700
     sx, sy = rng.uniform(0, W, n), rng.uniform(0, CY - 40, n) ** 1.0
@@ -272,7 +282,7 @@ def make_sky():
     star = cv2.GaussianBlur(star, (0, 0), 0.6) * 2.2
     sky += star[..., None] * np.array([0.85, 0.9, 1.0], np.float32)
     # moon
-    mx, my, mr = 260, 140, 26
+    mx, my, mr = (0.2 * W, 0.17 * H, 30) if VERTICAL else (260, 140, 26)
     d = np.sqrt((xx - mx) ** 2 + (yy - my) ** 2)
     disc = np.clip(mr + 0.5 - d, 0, 1)
     shade = np.clip(1 - 0.25 * ((xx - mx + 8) ** 2 + (yy - my - 5) ** 2) / mr ** 2, 0.6, 1)
@@ -289,7 +299,7 @@ def make_sky():
     x = -40
     while x < W + 40:
         bw = int(rng.uniform(14, 46))
-        far = np.exp(-((x - 450) / 700) ** 2) + 0.35 * np.exp(-((x - 1700) / 300) ** 2)
+        far = np.exp(-((x - 0.23 * W) / (0.36 * W)) ** 2) + 0.35 * np.exp(-((x - 0.89 * W) / (0.16 * W)) ** 2)
         bh = int(rng.uniform(6, 22) + far * rng.uniform(10, 70))
         y0 = int(CY - bh)
         x0, x1 = max(x, 0), min(x + bw, W)
@@ -461,8 +471,11 @@ def render(fi):
             add_glow(add, xr, yr, (0.9, 0.95, 1.0), max(r, 1.5), 0.18 * k + 0.05, stretch_y=4.0)
 
     # ---- streetlight poles (AA mask) + lamp heads
-    pole_mask = np.zeros((H, W), np.uint8)
-    for u in sorted(lamps, reverse=True):
+    pole_acc = np.zeros((H, W), np.float32)
+    for sub_i in range(3):
+      pole_mask = np.zeros((H, W), np.uint8)
+      for u0 in sorted(lamps, reverse=True):
+        u = u0 - SPEED / FPS * 0.5 * sub_i / 2
         xb, yb, Zb = project(u, V_LAMP_POLE, 0)
         xt, yt, Zt = project(u, V_LAMP_POLE, LAMP_H)
         xa, ya, Za = project(u, v_head, LAMP_H + 0.1)
@@ -471,11 +484,13 @@ def render(fi):
         wpx = max(1, int(round(0.16 * F / Zb)))
         cv2.line(pole_mask, (int(xb * 4), int(yb * 4)), (int(xt * 4), int(yt * 4)), 255, wpx, cv2.LINE_AA, 2)
         cv2.line(pole_mask, (int(xt * 4), int(yt * 4)), (int(xa * 4), int(ya * 4)), 255, max(1, wpx // 2 + 1), cv2.LINE_AA, 2)
-        r = 0.55 * F / Za
-        add_glow(add, xa, ya + 0.6 * r, LAMP_COL, max(r, 2.0), 1.1)
-        xr, yr, _ = project(u, v_head, -LAMP_H)
-        add_glow(add, xr, min(yr, H + 50), LAMP_COL, max(r * 1.4, 2.0), 0.08, stretch_y=3.0)
-    pm = pole_mask.astype(np.float32)[..., None] / 255
+        if sub_i == 1:
+            r = 0.55 * F / Za
+            add_glow(add, xa, ya + 0.6 * r, LAMP_COL, max(r, 2.0), 1.1)
+            xr, yr, _ = project(u, v_head, -LAMP_H)
+            add_glow(add, xr, min(yr, H + 50), LAMP_COL, max(r * 1.4, 2.0), 0.08, stretch_y=3.0)
+      pole_acc += pole_mask.astype(np.float32) / (3 * 255)
+    pm = pole_acc[..., None]
     img = img * (1 - pm) + pm * np.array([0.03, 0.03, 0.035], np.float32)
     img += add
 
@@ -487,11 +502,24 @@ def render(fi):
         patch, m, (x0, y0, x1, y1) = rot_blur_wheel(SRC_RGB, SRC_GREEN, wd["c"], wd["r"],
                                                     wheel_spin % 72, 20.0)
         src[y0:y1, x0:x1] = src[y0:y1, x0:x1] * (1 - m[..., None]) + patch * m[..., None]
+    # police-style strobe: blue double flash, then red double flash (0.6 s cycle)
+    ph = fi % 18
+    sb = 1.0 if ph in (0, 1, 4, 5) else 0.0
+    sr = 1.0 if ph in (9, 10, 13, 14) else 0.0
+    toff = (SRC_TINT["red"] * (1 - sr) + SRC_TINT["blue"] * (1 - sb))[..., None]
+    gray = (src @ np.array([0.3, 0.59, 0.11], np.float32))[..., None]
+    src = src * (1 - toff) + gray * 0.25 * toff
+    e_now = SRC_E + 1.3 * (SRC_STROBE["red"] * sr + SRC_STROBE["blue"] * sb)
     graded = night_grade(np.clip(src, 0, 1))
-    M = np.array([[K, 0, OX], [0, K, OY + bob]], np.float32)
+    # body motion: suspension pitch/roll and a gentle drift within the lane
+    drift = 4.0 * KS * math.sin(2 * math.pi * 0.13 * t + 0.5)
+    tilt = 0.12 * math.sin(2 * math.pi * 0.7 * t) + 0.05 * math.sin(2 * math.pi * 2.9 * t + 0.3)
+    Mb = np.array([[K, 0, OX + drift], [0, K, OY + bob], [0, 0, 1]], np.float32)
+    R = np.vstack([cv2.getRotationMatrix2D(tf((1100, 900)), tilt, 1.0), [0, 0, 1]]).astype(np.float32)
+    M = (R @ Mb)[:2]
     car = cv2.warpAffine(graded, M, (W, H), flags=cv2.INTER_AREA)
     ca = cv2.warpAffine(SRC_A, M, (W, H), flags=cv2.INTER_AREA)[..., None]
-    ce = cv2.warpAffine(SRC_E, M, (W, H), flags=cv2.INTER_AREA)[..., None]
+    ce = cv2.warpAffine(e_now, M, (W, H), flags=cv2.INTER_AREA)[..., None]
     lit = cv2.warpAffine(SRC_RGB, M, (W, H), flags=cv2.INTER_AREA)
 
     # moving reflection band from passing streetlights (front -> rear)
@@ -502,11 +530,11 @@ def render(fi):
         # band position along car follows the lamp
         p = (u + 6.0) / 18.0
         if -0.3 < p < 1.4:
-            xc = 380 + p * 1250
-            band = np.exp(-(((xx - xc) - 0.35 * (yy - 500)) / 85.0) ** 2)
+            xc = OX + K * (28 + p * 1736)
+            band = np.exp(-(((xx - xc) - 0.35 * (yy - (OY + K * 330))) / (85.0 * KS)) ** 2)
             sweep += band * math.exp(-((p - 0.5) / 0.7) ** 2)
         overall += 0.25 * math.exp(-((u - 4) / 10.0) ** 2)
-    upper = np.clip((760 - yy) / 300, 0.25, 1.0)
+    upper = np.clip((OY + K * 692 - yy) / (300 * KS), 0.25, 1.0)
     sweep = (sweep * upper)[..., None]
     car = car * (1 + overall) + sweep * (0.05 + 1.6 * clum ** 0.8) * LAMP_COL
     # cool rim light from sky on top edges
@@ -519,9 +547,16 @@ def render(fi):
     refl_src = car * 0.22 + lit * ce * 1.6
     refl = cv2.remap(np.ascontiguousarray(refl_src * ca), map_x, map_y, cv2.INTER_LINEAR, borderValue=0)
     refl = cv2.GaussianBlur(refl, (0, 0), sigmaX=3, sigmaY=10)
-    rfade = np.clip(1 - (yy - by[None, :]) / 170, 0, 1)[..., None] * (yy > by[None, :] - 2)[..., None]
+    rfade = np.clip(1 - (yy - by[None, :]) / (170 * KS), 0, 1)[..., None] * (yy > by[None, :] - 2)[..., None]
     img += refl * rfade * 0.9
 
+    for on, col, sx_ in ((sb, (0.25, 0.4, 1.0), 100), (sr, (1.0, 0.12, 0.1), 240)):
+        if on:
+            gx, gy = tf((sx_, 930))
+            add_glow(img, gx + drift, gy, col, 300 * KS, 0.22, stretch_x=1.8, stretch_y=0.7)
+            gx, gy = tf((sx_ + 60, 1150))
+            add_glow(img, gx + drift, gy, col, 160 * KS, 0.18, stretch_y=2.5)
+            img += 0.012 * np.array(col, np.float32)
     img = img * (1 - ca) + car * ca
     # emissive lights at full photo brightness + bloom
     emis = lit * ce * 1.25
@@ -539,7 +574,7 @@ def render(fi):
     # headlight lens glow (headlights face the camera)
     for (hx, hy, s) in [(335, 482, 1.0), (395, 485, 0.8), (335, 527, 0.9), (395, 530, 0.7)]:
         x, y = tf((hx, hy))
-        add_glow(img, x, y + bob, (0.85, 0.92, 1.0), 26 * s, 0.35)
+        add_glow(img, x, y + bob, (0.85, 0.92, 1.0), 26 * s * KS, 0.35)
 
     # ---- grade, vignette, grain
     vig = 1 - 0.55 * (((xx - W / 2) / (W * 0.62)) ** 2 + ((yy - H * 0.52) / (H * 0.75)) ** 2)
@@ -550,7 +585,7 @@ def render(fi):
     z = 1.0 + 0.05 * (t / DUR)
     sx = 1.2 * math.sin(2 * math.pi * 0.9 * t) + 0.6 * math.sin(2 * math.pi * 2.3 * t + 0.4)
     sy = 0.9 * math.sin(2 * math.pi * 1.3 * t + 1.1) + 0.5 * math.sin(2 * math.pi * 3.1 * t)
-    Mz = cv2.getRotationMatrix2D((W * 0.5, H * 0.55), 0.08 * math.sin(2 * math.pi * 0.4 * t), z)
+    Mz = cv2.getRotationMatrix2D((W * 0.5, OY + K * 500), 0.08 * math.sin(2 * math.pi * 0.4 * t), z)
     Mz[0, 2] += sx
     Mz[1, 2] += sy
     img = cv2.warpAffine(img, Mz, (W, H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
@@ -561,14 +596,20 @@ def render(fi):
 
     a1 = fade(1.2, 2.2, 4.6, 5.4)
     if a1 > 0:
-        lines = [("OWN THE NIGHT", FONT_L, 46, (W / 2, 70), 22, (235, 240, 255, 255))]
+        lines = ([("OWN THE NIGHT", FONT_L, 52, (W / 2, 470), 20, (235, 240, 255, 255))] if VERTICAL else
+                 [("OWN THE NIGHT", FONT_L, 46, (W / 2, 70), 22, (235, 240, 255, 255))])
         arr, gl, _ = text_layer(lines, a1)
         img = img * (1 - arr[..., 3:] * a1) + arr[..., :3] * arr[..., 3:] * a1 + gl[..., :3] * gl[..., 3:] * 0.4 * a1
     a2 = fade(8.6, 9.6, 11.6, 12.5)
     if a2 > 0:
         img *= 1 - 0.25 * a2
-        lines = [("SELTOS", FONT_B, 150, (W / 2, 40), 34, (255, 255, 255, 255)),
-                 ("HTK (O) TURBO  ·  2026 FACELIFT", FONT_L, 38, (W / 2, 215), 10, (210, 222, 255, 255))]
+        if VERTICAL:
+            lines = [("SELTOS", FONT_B, 170, (W / 2, 330), 30, (255, 255, 255, 255)),
+                     ("HTK (O) TURBO", FONT_L, 46, (W / 2, 540), 14, (210, 222, 255, 255)),
+                     ("2026 FACELIFT", FONT_L, 46, (W / 2, 605), 14, (210, 222, 255, 255))]
+        else:
+            lines = [("SELTOS", FONT_B, 150, (W / 2, 40), 34, (255, 255, 255, 255)),
+                     ("HTK (O) TURBO  ·  2026 FACELIFT", FONT_L, 38, (W / 2, 215), 10, (210, 222, 255, 255))]
         arr, gl, _ = text_layer(lines, a2)
         img = img * (1 - arr[..., 3:] * a2) + arr[..., :3] * arr[..., 3:] * a2 + gl[..., :3] * gl[..., 3:] * np.array([0.5, 0.7, 1.4]) * a2
 
